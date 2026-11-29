@@ -179,6 +179,9 @@
         {#if snapshot.battery.has_battery}
           <span class="mx-1" style="color: var(--text-3);">·</span>
           Batt {snapshot.battery.charge_percent.toFixed(0)}%{snapshot.battery.is_charging ? " (AC)" : ""}
+        {:else}
+          <span class="mx-1" style="color: var(--text-3);">·</span>
+          AC
         {/if}
       </span>
     </div>

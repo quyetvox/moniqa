@@ -1,13 +1,28 @@
+#[cfg(target_os = "macos")]
+use crate::collector::iokit;
+#[cfg(target_os = "windows")]
+use crate::collector::windows::WindowsPdhDisk;
 use crate::models::{DiskPartitionInfo, DiskStats, NetworkInterfaceInfo, NetworkStats};
+use std::time::Instant;
 use sysinfo::{Disks, Networks};
 
 pub struct DiskNetCollector {
     networks: Networks,
     disks: Disks,
+    #[cfg(target_os = "macos")]
+    prev_disk_read: u64,
+    #[cfg(target_os = "macos")]
+    prev_disk_write: u64,
+    #[cfg(target_os = "macos")]
+    prev_disk_time: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    pdh_disk: Option<WindowsPdhDisk>,
 }
 
 impl DiskNetCollector {
     pub fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let (read_bytes, write_bytes) = iokit::read_total_disk_io_bytes();
         Self {
             networks: Networks::new_with_refreshed_list()
                 .or_else(|_| Networks::new())
@@ -15,6 +30,14 @@ impl DiskNetCollector {
             disks: Disks::new_with_refreshed_list()
                 .or_else(|_| Disks::new())
                 .unwrap(),
+            #[cfg(target_os = "macos")]
+            prev_disk_read: read_bytes,
+            #[cfg(target_os = "macos")]
+            prev_disk_write: write_bytes,
+            #[cfg(target_os = "macos")]
+            prev_disk_time: Some(Instant::now()),
+            #[cfg(target_os = "windows")]
+            pdh_disk: WindowsPdhDisk::new(),
         }
     }
 
@@ -57,9 +80,41 @@ impl DiskNetCollector {
             });
         }
 
+        #[cfg(target_os = "macos")]
+        let (read_bytes_per_sec, write_bytes_per_sec) = {
+            let (curr_read, curr_write) = iokit::read_total_disk_io_bytes();
+            let now = Instant::now();
+            let rates = if let Some(prev_t) = self.prev_disk_time {
+                let elapsed = now.duration_since(prev_t).as_secs_f64();
+                if elapsed > 0.05 {
+                    let r_rate = (curr_read.saturating_sub(self.prev_disk_read) as f64 / elapsed) as u64;
+                    let w_rate = (curr_write.saturating_sub(self.prev_disk_write) as f64 / elapsed) as u64;
+                    (r_rate, w_rate)
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            };
+            self.prev_disk_read = curr_read;
+            self.prev_disk_write = curr_write;
+            self.prev_disk_time = Some(now);
+            rates
+        };
+
+        #[cfg(target_os = "windows")]
+        let (read_bytes_per_sec, write_bytes_per_sec) = self
+            .pdh_disk
+            .as_ref()
+            .map(|p| p.collect())
+            .unwrap_or((0, 0));
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let (read_bytes_per_sec, write_bytes_per_sec) = (0, 0);
+
         let disk_stats = DiskStats {
-            read_bytes_per_sec: 0,
-            write_bytes_per_sec: 0,
+            read_bytes_per_sec,
+            write_bytes_per_sec,
             disks: disk_list,
         };
 

@@ -269,8 +269,14 @@
           <div class="font-num text-[15px] font-semibold leading-tight mt-0.5">
             {snapshot.gpu.usage_percent.toFixed(1)}<span class="text-[10px] ml-0.5 font-normal" style="color: var(--text-3);">%</span>
           </div>
-          <div class="font-num text-[10px] truncate" style="color: var(--text-3);">
-            {snapshot.gpu.power_watts.toFixed(1)}W · {snapshot.gpu.frequency_mhz > 0 ? `${snapshot.gpu.frequency_mhz}MHz` : "—"}
+          <div class="font-num text-[10px] truncate" style="color: var(--text-3);" title={snapshot.gpu.name ?? undefined}>
+            {#if snapshot.gpu.power_watts > 0}
+              {snapshot.gpu.power_watts.toFixed(1)}W · {snapshot.gpu.frequency_mhz > 0 ? `${snapshot.gpu.frequency_mhz}MHz` : (snapshot.gpu.name ?? "—")}
+            {:else if snapshot.gpu.frequency_mhz > 0}
+              {snapshot.gpu.frequency_mhz}MHz{snapshot.gpu.name ? ` · ${snapshot.gpu.name}` : ""}
+            {:else}
+              {snapshot.gpu.name ?? "—"}
+            {/if}
           </div>
         </div>
         <Sparkline data={stats.gpuHistory.slice(-30)} width={48} height={22} color="var(--s-gpu)" />
@@ -487,8 +493,16 @@
             <CapacityBar value={swapPct} color="var(--s-mem)" height={4} />
           </div>
           <div class="flex justify-between text-[10px] pt-0.5 font-num" style="color: var(--text-3);">
-            <span>GPU VRAM</span>
-            <span>{snapshot.gpu.vram_used_bytes > 0 ? formatBytes(snapshot.gpu.vram_used_bytes) : "Shared / Unified"}</span>
+            <span class="truncate pr-2">{snapshot.gpu.name ? `VRAM (${snapshot.gpu.name})` : "GPU VRAM"}</span>
+            <span class="shrink-0">
+              {#if snapshot.gpu.vram_used_bytes > 0 && snapshot.gpu.vram_total_bytes > 0}
+                {formatBytes(snapshot.gpu.vram_used_bytes)} / {formatBytes(snapshot.gpu.vram_total_bytes)}
+              {:else if snapshot.gpu.vram_used_bytes > 0}
+                {formatBytes(snapshot.gpu.vram_used_bytes)}
+              {:else}
+                Shared / Unified
+              {/if}
+            </span>
           </div>
         </div>
       </div>
@@ -565,7 +579,9 @@
               { key: "cpu_temp", name: "CPU Die", val: snapshot.thermal.cpu_temp_c },
               { key: "gpu_temp", name: "GPU Die", val: snapshot.thermal.gpu_temp_c },
               { key: "pkg_temp", name: "SoC Package", val: snapshot.thermal.package_temp_c },
-              { key: "bat_temp", name: "Battery Cell", val: snapshot.thermal.battery_temp_c },
+              ...(snapshot.battery.has_battery
+                ? [{ key: "bat_temp", name: "Battery Cell", val: snapshot.thermal.battery_temp_c }]
+                : []),
             ] as row}
               {@const b = boundText(row.key)}
               <tr class="h-5">

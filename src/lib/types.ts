@@ -30,6 +30,7 @@ export interface MemoryStats {
 }
 
 export interface GpuStats {
+  name: string | null;
   usage_percent: number;
   power_watts: number;
   frequency_mhz: number;

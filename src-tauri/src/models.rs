@@ -36,6 +36,7 @@ pub struct MemoryStats {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuStats {
+    pub name: Option<String>,
     pub usage_percent: f32,
     pub power_watts: f32,
     pub frequency_mhz: u32,

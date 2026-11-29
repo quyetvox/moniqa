@@ -1,32 +1,39 @@
+#![cfg(target_os = "macos")]
+
+use crate::collector::iokit::{self, SmcClient};
 use crate::models::{FanStats, GpuStats, ThermalStats};
 
 pub struct AppleSiliconCollector {
     sampler: Option<macmon::Sampler>,
-    chip_name: String,
+    chip_name: Option<String>,
+    smc: Option<SmcClient>,
 }
 
 impl AppleSiliconCollector {
     pub fn new() -> Self {
+        let smc = SmcClient::open();
         match macmon::Sampler::new() {
             Ok(sampler) => {
                 let chip_name = sampler.get_soc_info().chip_name.clone();
                 Self {
                     sampler: Some(sampler),
-                    chip_name,
+                    chip_name: Some(chip_name),
+                    smc,
                 }
             }
             Err(e) => {
-                eprintln!("[MoniQA] macmon Sampler init fallback: {}", e);
+                eprintln!("[MoniQA] macmon Sampler init fallback (Intel/non-SoC): {}", e);
                 Self {
                     sampler: None,
-                    chip_name: "Apple Silicon / Mac".to_string(),
+                    chip_name: None,
+                    smc,
                 }
             }
         }
     }
 
-    pub fn get_chip_name(&self) -> &str {
-        &self.chip_name
+    pub fn get_chip_name(&self) -> Option<&str> {
+        self.chip_name.as_deref()
     }
 
     pub fn collect(&mut self, duration_ms: u32, total_ram: u64) -> (GpuStats, ThermalStats, Vec<FanStats>) {
@@ -37,6 +44,7 @@ impl AppleSiliconCollector {
                     let gpu_power = metrics.gpu_power;
 
                     let gpu_stats = GpuStats {
+                        name: self.chip_name.clone(),
                         usage_percent: gpu_usage,
                         power_watts: gpu_power,
                         frequency_mhz: 0,
@@ -54,7 +62,7 @@ impl AppleSiliconCollector {
                         battery_temp_c: None,
                     };
 
-                    let fan_stats: Vec<FanStats> = metrics
+                    let mut fan_stats: Vec<FanStats> = metrics
                         .fans
                         .iter()
                         .enumerate()
@@ -65,6 +73,12 @@ impl AppleSiliconCollector {
                         })
                         .collect();
 
+                    if fan_stats.is_empty() {
+                        if let Some(smc) = &self.smc {
+                            fan_stats = smc.collect_fans();
+                        }
+                    }
+
                     return (gpu_stats, thermal_stats, fan_stats);
                 }
                 Err(e) => {
@@ -73,22 +87,36 @@ impl AppleSiliconCollector {
             }
         }
 
-        // Fallback if macmon is unavailable or error
-        (
-            GpuStats {
+        // Intel Mac / Discrete GPU / IOKit + AppleSMC fallback
+        let iokit_gpu = iokit::collect_iokit_gpu(total_ram);
+        let iokit_gpu_temp = iokit_gpu.as_ref().and_then(|g| g.temp_c);
+
+        let gpu_stats = iokit_gpu
+            .as_ref()
+            .map(iokit::to_gpu_stats)
+            .unwrap_or(GpuStats {
+                name: None,
                 usage_percent: 0.0,
                 power_watts: 0.0,
                 frequency_mhz: 0,
                 vram_used_bytes: 0,
                 vram_total_bytes: total_ram,
-            },
-            ThermalStats {
-                cpu_temp_c: 0.0,
-                gpu_temp_c: 0.0,
-                package_temp_c: None,
-                battery_temp_c: None,
-            },
-            Vec::new(),
-        )
+            });
+
+        let (thermal_stats, fan_stats) = if let Some(smc) = &self.smc {
+            (smc.collect_thermal(iokit_gpu_temp), smc.collect_fans())
+        } else {
+            (
+                ThermalStats {
+                    cpu_temp_c: 0.0,
+                    gpu_temp_c: iokit_gpu_temp.unwrap_or(0.0),
+                    package_temp_c: None,
+                    battery_temp_c: None,
+                },
+                Vec::new(),
+            )
+        };
+
+        (gpu_stats, thermal_stats, fan_stats)
     }
 }

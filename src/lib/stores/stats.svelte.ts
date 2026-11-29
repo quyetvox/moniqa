@@ -149,6 +149,7 @@ function createMockSnapshot(tick: number): SystemSnapshot {
       swap_total_bytes: 4.0 * 1024 ** 3,
     },
     gpu: {
+      name: "Apple M3 Pro",
       usage_percent: gpu,
       power_watts: 3.4 + (gpu / 100) * 14.2,
       frequency_mhz: 980,
