@@ -1,5 +1,45 @@
 use crate::models::BatteryStats;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use crate::collector::iokit;
+#[cfg(target_os = "macos")]
 use std::process::Command;
+
+const BATTERY_CACHE_TTL: Duration = Duration::from_secs(5);
+const NO_BATTERY_CACHE_TTL: Duration = Duration::from_secs(15);
+
+pub struct BatteryCollector {
+    cached: Option<BatteryStats>,
+    last_updated: Option<Instant>,
+}
+
+impl BatteryCollector {
+    pub fn new() -> Self {
+        Self {
+            cached: None,
+            last_updated: None,
+        }
+    }
+
+    pub fn collect(&mut self) -> BatteryStats {
+        if let (Some(cached), Some(ts)) = (&self.cached, self.last_updated) {
+            let ttl = if cached.has_battery {
+                BATTERY_CACHE_TTL
+            } else {
+                NO_BATTERY_CACHE_TTL
+            };
+            if ts.elapsed() < ttl {
+                return cached.clone();
+            }
+        }
+
+        let fresh = collect_battery();
+        self.cached = Some(fresh.clone());
+        self.last_updated = Some(Instant::now());
+        fresh
+    }
+}
 
 pub fn collect_battery() -> BatteryStats {
     #[cfg(target_os = "windows")]
@@ -12,7 +52,12 @@ pub fn collect_battery() -> BatteryStats {
         return collect_battery_macos();
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        return crate::collector::linux::collect_battery_linux();
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     BatteryStats {
         has_battery: false,
         charge_percent: 100.0,
@@ -25,68 +70,14 @@ pub fn collect_battery() -> BatteryStats {
 
 #[cfg(target_os = "macos")]
 fn collect_battery_macos() -> BatteryStats {
-    let output = Command::new("ioreg")
-        .args(["-r", "-c", "AppleSmartBattery", "-d", "1"])
-        .output();
+    // Direct IOKit FFI read (~100-200 us vs ~20,000 us spawning `ioreg`).
+    if let Some(stats) = iokit::read_battery_iokit() {
+        return stats;
+    }
 
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if text.trim().is_empty() {
-            if let Some(ups) = collect_ups_via_pmset() {
-                return ups;
-            }
-            return BatteryStats {
-                has_battery: false,
-                charge_percent: 100.0,
-                is_charging: false,
-                health_percent: None,
-                cycle_count: None,
-                temperature_c: None,
-            };
-        }
-
-        let mut current_capacity: Option<f32> = None;
-        let mut max_capacity: Option<f32> = None;
-        let mut is_charging = false;
-        let mut cycle_count: Option<u32> = None;
-        let mut temperature_c: Option<f32> = None;
-
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with("\"CurrentCapacity\" =") {
-                if let Some(val) = line.split('=').nth(1) {
-                    current_capacity = val.trim().parse::<f32>().ok();
-                }
-            } else if line.starts_with("\"MaxCapacity\" =") {
-                if let Some(val) = line.split('=').nth(1) {
-                    max_capacity = val.trim().parse::<f32>().ok();
-                }
-            } else if line.starts_with("\"IsCharging\" =") {
-                is_charging = line.contains("Yes");
-            } else if line.starts_with("\"CycleCount\" =") {
-                if let Some(val) = line.split('=').nth(1) {
-                    cycle_count = val.trim().parse::<u32>().ok();
-                }
-            } else if line.starts_with("\"Temperature\" =") {
-                if let Some(val) = line.split('=').nth(1) {
-                    if let Ok(raw_temp) = val.trim().parse::<f32>() {
-                        temperature_c = Some(raw_temp / 100.0);
-                    }
-                }
-            }
-        }
-
-        let charge_percent = current_capacity.unwrap_or(0.0);
-        let health_percent = max_capacity;
-
-        return BatteryStats {
-            has_battery: true,
-            charge_percent,
-            is_charging,
-            health_percent,
-            cycle_count,
-            temperature_c,
-        };
+    // Desktop / UPS fallback via pmset (only reached when no AppleSmartBattery exists).
+    if let Some(ups) = collect_ups_via_pmset() {
+        return ups;
     }
 
     BatteryStats {

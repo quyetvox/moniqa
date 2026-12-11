@@ -5,6 +5,7 @@ pub mod cpu;
 pub mod disk_net;
 #[cfg(target_os = "macos")]
 pub mod iokit;
+pub mod linux;
 pub mod memory;
 pub mod processes;
 pub mod system_info;
@@ -13,59 +14,116 @@ pub mod windows;
 
 use crate::models::SystemSnapshot;
 use std::time::{SystemTime, UNIX_EPOCH};
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
 pub struct CollectorHub {
     sys: System,
     disk_net: disk_net::DiskNetCollector,
+    battery: battery::BatteryCollector,
+    processes: processes::AsyncProcessCollector,
+    system_info_cache: system_info::SystemInfoCache,
     #[cfg(target_os = "macos")]
     apple_silicon: apple_silicon::AppleSiliconCollector,
     #[cfg(target_os = "windows")]
     windows: windows::WindowsCollector,
+    #[cfg(target_os = "linux")]
+    linux: linux::LinuxCollector,
 }
 
 impl CollectorHub {
     pub fn new() -> Self {
-        let mut sys = System::new_all().or_else(|_| System::new()).unwrap();
-        sys.refresh_all();
+        // Initialize only CPU & Memory on the main hub (processes run asynchronously).
+        let refresh = RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_memory(MemoryRefreshKind::everything());
+
+        let sys = System::new_with_specifics(refresh)
+            .or_else(|_| System::new())
+            .unwrap();
+
         let disk_net = disk_net::DiskNetCollector::new();
+        let battery = battery::BatteryCollector::new();
+        let processes = processes::AsyncProcessCollector::new(15);
+
+        #[cfg(target_os = "macos")]
+        let apple_silicon = apple_silicon::AppleSiliconCollector::new();
+        #[cfg(target_os = "windows")]
+        let windows = windows::WindowsCollector::new();
+        #[cfg(target_os = "linux")]
+        let linux = linux::LinuxCollector::new();
+
+        let cpu_brand = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().to_string())
+            .unwrap_or_default();
+
+        #[cfg(target_os = "macos")]
+        let chip_override = apple_silicon.get_chip_name();
+        #[cfg(not(target_os = "macos"))]
+        let chip_override: Option<&str> = None;
+
+        let system_info_cache = system_info::SystemInfoCache::new(chip_override, &cpu_brand);
 
         Self {
             sys,
             disk_net,
+            battery,
+            processes,
+            system_info_cache,
             #[cfg(target_os = "macos")]
-            apple_silicon: apple_silicon::AppleSiliconCollector::new(),
+            apple_silicon,
             #[cfg(target_os = "windows")]
-            windows: windows::WindowsCollector::new(),
+            windows,
+            #[cfg(target_os = "linux")]
+            linux,
         }
     }
 
+    pub fn set_ui_active(&self, active: bool) {
+        #[cfg(target_os = "macos")]
+        self.apple_silicon.set_ui_active(active);
+        #[cfg(not(target_os = "macos"))]
+        let _ = active;
+    }
+
+    /// Ultra-lightweight tray-only collection when all UI windows are hidden.
+    /// Returns `(global_cpu_usage, cpu_temp_c)` without enumerating processes, disks, or networks.
+    pub fn collect_tray_metrics(&mut self) -> (f32, f32) {
+        self.sys.refresh_cpu_usage();
+        let cpu_usage = self.sys.global_cpu_usage();
+
+        #[cfg(target_os = "macos")]
+        let cpu_temp = self.apple_silicon.collect_cpu_temp_only();
+        #[cfg(target_os = "linux")]
+        let cpu_temp = self.linux.collect_cpu_temp_only();
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let cpu_temp = 0.0;
+
+        (cpu_usage, cpu_temp)
+    }
+
     pub fn collect_snapshot(&mut self) -> SystemSnapshot {
-        // Refresh sysinfo core
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
 
         let cpu = cpu::collect_cpu(&self.sys);
         let memory = memory::collect_memory(&self.sys);
         let (disk, network) = self.disk_net.collect();
-        let top_processes = processes::collect_top_processes(&self.sys, 15);
-        let battery = battery::collect_battery();
+        let top_processes = self.processes.collect();
+        let battery = self.battery.collect();
 
         #[cfg(target_os = "macos")]
-        let (gpu, thermal, fans, chip_override) = {
-            let (gpu, thermal, fans) = self.apple_silicon.collect(3000, memory.total_bytes);
-            (gpu, thermal, fans, self.apple_silicon.get_chip_name())
-        };
+        let (gpu, thermal, fans) = self.apple_silicon.collect(0, memory.total_bytes);
 
         #[cfg(target_os = "windows")]
-        let (gpu, thermal, fans, chip_override) = {
-            let (gpu, thermal, fans) = self.windows.collect(memory.total_bytes);
-            (gpu, thermal, fans, None)
-        };
+        let (gpu, thermal, fans) = self.windows.collect(memory.total_bytes);
 
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let (gpu, thermal, fans, chip_override) = (
+        #[cfg(target_os = "linux")]
+        let (gpu, thermal, fans) = self.linux.collect(memory.total_bytes);
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        let (gpu, thermal, fans) = (
             crate::models::GpuStats {
                 name: None,
                 usage_percent: 0.0,
@@ -81,10 +139,9 @@ impl CollectorHub {
                 battery_temp_c: None,
             },
             Vec::new(),
-            None,
         );
 
-        let system_info = system_info::collect_system_info(chip_override, &cpu.model_name);
+        let system_info = self.system_info_cache.snapshot();
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

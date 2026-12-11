@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import type { DensityMode, NetworkUnit, TimeWindow } from "../types";
 
 interface PersistedSettings {
@@ -78,6 +79,9 @@ class SettingsStore {
   setIntervalMs(ms: number) {
     this.intervalMs = ms;
     this.persist();
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      void invoke("set_poll_interval", { intervalMs: ms }).catch(() => {});
+    }
   }
 
   togglePause() {

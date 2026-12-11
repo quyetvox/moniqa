@@ -1,17 +1,28 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { theme } from "../../stores/theme.svelte";
   import { formatTimeShort } from "../../utils/format";
+  import {
+    GpuChartSurface,
+    getSeriesLength,
+    getSeriesPeak,
+    getSeriesValue,
+    type SeriesDataSource,
+  } from "../../gpu/chartRenderer";
 
   export interface ChartSeries {
     id: string;
     label: string;
-    data: number[];
+    data: SeriesDataSource;
     color: string;
     formatValue?: (v: number) => string;
   }
 
   interface Props {
     series: ChartSeries[];
-    timestamps?: number[];
+    timestamps?: SeriesDataSource;
+    limit?: number;
+    version?: number;
     height?: number;
     yMax?: number; // 0 = auto scale
     yTicks?: number;
@@ -23,6 +34,8 @@
   let {
     series,
     timestamps = [],
+    limit = 60,
+    version = 0,
     height = 200,
     yMax = 100,
     yTicks = 4,
@@ -32,8 +45,10 @@
   }: Props = $props();
 
   let containerEl = $state<HTMLDivElement | null>(null);
+  let canvasEl = $state<HTMLCanvasElement | null>(null);
   let width = $state(600);
   let hoverIdx = $state<number | null>(null);
+  let surface: GpuChartSurface | null = null;
 
   $effect(() => {
     if (!containerEl) return;
@@ -48,6 +63,15 @@
     return () => ro.disconnect();
   });
 
+  $effect(() => {
+    if (!canvasEl) return;
+    surface = new GpuChartSurface(canvasEl, { preferGpu: true });
+    return () => {
+      surface?.destroy();
+      surface = null;
+    };
+  });
+
   const padLeft = 44;
   const padRight = 10;
   const padTop = 10;
@@ -56,43 +80,66 @@
   let plotW = $derived(Math.max(width - padLeft - padRight, 40));
   let plotH = $derived(Math.max(height - padTop - padBottom, 40));
 
-  let maxLen = $derived(
-    Math.max(...series.map((s) => s.data.length), 0)
-  );
+  let maxLen = $derived.by(() => {
+    void version;
+    let m = 0;
+    for (const s of series) {
+      const len = getSeriesLength(s.data, limit);
+      if (len > m) m = len;
+    }
+    return m;
+  });
 
   let effectiveYMax = $derived.by(() => {
+    void version;
     if (yMax > 0) return yMax;
     let peak = 0;
     for (const s of series) {
-      for (const v of s.data) {
-        if (v > peak) peak = v;
-      }
+      const p = getSeriesPeak(s.data, limit);
+      if (p > peak) peak = p;
     }
     return peak > 0 ? peak * 1.15 : 100;
   });
 
-  function buildPoints(data: number[]): string {
-    if (data.length === 0) return "";
-    if (data.length === 1) {
-      const y = padTop + plotH - (Math.min(data[0], effectiveYMax) / effectiveYMax) * plotH;
-      return `${padLeft},${y.toFixed(1)} ${(padLeft + plotW).toFixed(1)},${y.toFixed(1)}`;
-    }
-    const stepX = plotW / (data.length - 1);
-    return data
-      .map((val, idx) => {
-        const x = padLeft + idx * stepX;
-        const clamped = Math.max(0, Math.min(val, effectiveYMax));
-        const y = padTop + plotH - (clamped / effectiveYMax) * plotH;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-  }
+  let yGridValues = $derived(
+    Array.from({ length: yTicks + 1 }, (_, i) => (effectiveYMax / yTicks) * i)
+  );
 
-  function buildArea(pts: string): string {
-    if (!pts) return "";
-    const bottom = (padTop + plotH).toFixed(1);
-    return `M ${padLeft},${bottom} L ${pts} L ${(padLeft + plotW).toFixed(1)},${bottom} Z`;
-  }
+  let hoverX = $derived.by(() => {
+    if (hoverIdx === null || maxLen < 2) return null;
+    return padLeft + (hoverIdx / (maxLen - 1)) * plotW;
+  });
+
+  $effect(() => {
+    void version;
+    void theme.isDark;
+    if (!surface) return;
+
+    const gridLines = yGridValues.map((val) => ({
+      yPx: padTop + plotH - (val / effectiveYMax) * plotH,
+      color: "var(--line)",
+    }));
+
+    surface.render({
+      width,
+      height,
+      padLeft,
+      padRight,
+      padTop,
+      padBottom,
+      yMax: effectiveYMax,
+      gridLines,
+      hoverX,
+      hoverColor: "var(--text-3)",
+      series: series.map((s) => ({
+        data: s.data,
+        limit,
+        color: s.color,
+        fillAlpha: 0.11,
+        lineWidth: 1.5,
+      })),
+    });
+  });
 
   function handleMouseMove(e: MouseEvent) {
     if (maxLen < 2 || !containerEl) return;
@@ -106,117 +153,73 @@
     hoverIdx = Math.max(0, Math.min(idx, maxLen - 1));
   }
 
-  let hoverX = $derived.by(() => {
-    if (hoverIdx === null || maxLen < 2) return 0;
-    return padLeft + (hoverIdx / (maxLen - 1)) * plotW;
+  onDestroy(() => {
+    surface?.destroy();
+    surface = null;
   });
-
-  let yGridValues = $derived(
-    Array.from({ length: yTicks + 1 }, (_, i) => (effectiveYMax / yTicks) * i)
-  );
 </script>
 
 <div
   bind:this={containerEl}
   class="relative w-full select-none {paused ? 'opacity-75' : ''}"
-  style="height: {height}px;"
+  style="height: {height}px; contain: layout style;"
   onmousemove={handleMouseMove}
   onmouseleave={() => (hoverIdx = null)}
   role="img"
   aria-label="Resource usage chart"
 >
-  <svg {width} {height} class="block">
-    <!-- Horizontal gridlines & Y labels -->
-    {#each yGridValues as val}
-      {@const y = padTop + plotH - (val / effectiveYMax) * plotH}
-      <line
-        x1={padLeft}
-        y1={y}
-        x2={padLeft + plotW}
-        y2={y}
-        stroke="var(--line)"
-        stroke-width="1"
-      />
-      <text
-        x={padLeft - 6}
-        y={y + 3}
-        text-anchor="end"
-        fill="var(--text-3)"
-        class="font-num text-[10px]"
-      >
-        {formatY(val)}
-      </text>
-    {/each}
+  <!-- GPU-accelerated WebGL2 (with Canvas 2D fallback) plot layer -->
+  <canvas
+    bind:this={canvasEl}
+    class="block absolute inset-0 pointer-events-none"
+    style="width: {width}px; height: {height}px;"
+  ></canvas>
 
-    <!-- Time axis baseline labels -->
-    <text
-      x={padLeft}
-      y={height - 5}
-      text-anchor="start"
-      fill="var(--text-3)"
-      class="font-num text-[10px]"
+  <!-- Crisp native HTML axis labels -->
+  {#each yGridValues as val}
+    {@const y = padTop + plotH - (val / effectiveYMax) * plotH}
+    <span
+      class="pointer-events-none absolute font-num text-[10px] text-right leading-none"
+      style="left: 0; width: {padLeft - 6}px; top: {y - 5}px; color: var(--text-3);"
     >
-      -{timeLabel}
-    </text>
-    <text
-      x={padLeft + plotW}
-      y={height - 5}
-      text-anchor="end"
-      fill="var(--text-3)"
-      class="font-num text-[10px]"
-    >
-      now
-    </text>
+      {formatY(val)}
+    </span>
+  {/each}
 
-    <!-- Series paths -->
+  <span
+    class="pointer-events-none absolute font-num text-[10px] leading-none"
+    style="left: {padLeft}px; bottom: 4px; color: var(--text-3);"
+  >
+    -{timeLabel}
+  </span>
+  <span
+    class="pointer-events-none absolute font-num text-[10px] leading-none"
+    style="right: {padRight}px; bottom: 4px; color: var(--text-3);"
+  >
+    now
+  </span>
+
+  <!-- Hover dots -->
+  {#if hoverIdx !== null && hoverX !== null && maxLen >= 2}
     {#each series as s (s.id)}
-      {@const pts = buildPoints(s.data)}
-      {@const area = buildArea(pts)}
-      {#if area}
-        <path d={area} fill={s.color} fill-opacity="0.11" />
-      {/if}
-      {#if pts}
-        <polyline
-          points={pts}
-          fill="none"
-          stroke={s.color}
-          stroke-width="1.5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
+      {#if hoverIdx < getSeriesLength(s.data, limit)}
+        {@const rawVal = getSeriesValue(s.data, limit, hoverIdx)}
+        {@const val = Math.max(0, Math.min(rawVal, effectiveYMax))}
+        {@const cy = padTop + plotH - (val / effectiveYMax) * plotH}
+        <span
+          class="pointer-events-none absolute w-2 h-2 rounded-full"
+          style="
+            left: {hoverX - 4}px;
+            top: {cy - 4}px;
+            background: {s.color};
+            border: 1.5px solid var(--bg-1);
+          "
+        ></span>
       {/if}
     {/each}
 
-    <!-- Hover crosshair & dots -->
-    {#if hoverIdx !== null && maxLen >= 2}
-      <line
-        x1={hoverX}
-        y1={padTop}
-        x2={hoverX}
-        y2={padTop + plotH}
-        stroke="var(--text-3)"
-        stroke-width="1"
-        stroke-dasharray="3 2"
-      />
-      {#each series as s (s.id)}
-        {#if hoverIdx < s.data.length}
-          {@const val = Math.max(0, Math.min(s.data[hoverIdx], effectiveYMax))}
-          {@const cy = padTop + plotH - (val / effectiveYMax) * plotH}
-          <circle
-            cx={hoverX}
-            cy={cy}
-            r="3"
-            fill={s.color}
-            stroke="var(--bg-1)"
-            stroke-width="1.5"
-          />
-        {/if}
-      {/each}
-    {/if}
-  </svg>
-
-  <!-- Hover Tooltip -->
-  {#if hoverIdx !== null && maxLen >= 2}
+    <!-- Hover Tooltip -->
+    {@const hoverTs = hoverIdx < getSeriesLength(timestamps, limit) ? getSeriesValue(timestamps, limit, hoverIdx) : 0}
     <div
       class="pointer-events-none absolute top-2 z-10 px-2.5 py-1.5 text-[11px] font-num"
       style="
@@ -227,21 +230,22 @@
         box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
       "
     >
-      {#if timestamps[hoverIdx]}
+      {#if hoverTs > 0}
         <div class="text-[10px] mb-1" style="color: var(--text-3);">
-          {formatTimeShort(timestamps[hoverIdx])}
+          {formatTimeShort(hoverTs)}
         </div>
       {/if}
       <div class="space-y-0.5">
         {#each series as s (s.id)}
-          {#if hoverIdx < s.data.length}
+          {#if hoverIdx < getSeriesLength(s.data, limit)}
+            {@const v = getSeriesValue(s.data, limit, hoverIdx)}
             <div class="flex items-center justify-between gap-3">
               <span class="flex items-center gap-1.5" style="color: var(--text-2);">
                 <span class="w-2 h-2 rounded-full" style="background: {s.color};"></span>
                 {s.label}
               </span>
               <span class="font-semibold" style="color: var(--text-1);">
-                {s.formatValue ? s.formatValue(s.data[hoverIdx]) : `${s.data[hoverIdx].toFixed(1)}%`}
+                {s.formatValue ? s.formatValue(v) : `${v.toFixed(1)}%`}
               </span>
             </div>
           {/if}

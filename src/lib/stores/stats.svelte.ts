@@ -1,5 +1,7 @@
+import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { SensorBounds, SystemSnapshot } from "../types";
+import { Float64RingBuffer } from "../utils/ringBuffer";
 import { settings } from "./settings.svelte";
 
 const MAX_HISTORY = 300;
@@ -9,14 +11,23 @@ class StatsStore {
   connected = $state(false);
   isMockMode = $state(false);
 
-  cpuHistory = $state<number[]>([]);
-  ramHistory = $state<number[]>([]);
-  gpuHistory = $state<number[]>([]);
-  diskReadHistory = $state<number[]>([]);
-  diskWriteHistory = $state<number[]>([]);
-  netRxHistory = $state<number[]>([]);
-  netTxHistory = $state<number[]>([]);
-  timestamps = $state<number[]>([]);
+  /**
+   * Monotonic tick counter incremented on every ingested sample.
+   * Chart components subscribe to `version` and read directly from the
+   * zero-allocation Float64RingBuffers without cloning arrays every tick.
+   */
+  version = $state(0);
+
+  readonly cpuHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly ramHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly gpuHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly diskReadHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly diskWriteHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly diskTotalHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly netRxHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly netTxHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly netTotalHistory = new Float64RingBuffer(MAX_HISTORY);
+  readonly timestamps = new Float64RingBuffer(MAX_HISTORY);
 
   sensorBounds = $state<Record<string, SensorBounds>>({});
 
@@ -30,6 +41,15 @@ class StatsStore {
 
     if (isTauri) {
       try {
+        // Hydrate immediately from cached backend snapshot (0ms first paint).
+        const initial = await invoke<SystemSnapshot | null>("get_latest_snapshot").catch(() => null);
+        if (initial) {
+          this.ingest(initial);
+        }
+
+        // Sync persisted poll interval with backend.
+        void invoke("set_poll_interval", { intervalMs: settings.intervalMs }).catch(() => {});
+
         this.unlisten = await listen<SystemSnapshot>("system-stats", (event) => {
           this.ingest(event.payload);
         });
@@ -60,27 +80,21 @@ class StatsStore {
         ? (snapshot.memory.used_bytes / snapshot.memory.total_bytes) * 100
         : 0;
     const gpuVal = snapshot.gpu.usage_percent;
+    const diskR = snapshot.disk.read_bytes_per_sec;
+    const diskW = snapshot.disk.write_bytes_per_sec;
+    const netRx = snapshot.network.total_received_bytes_per_sec;
+    const netTx = snapshot.network.total_transmitted_bytes_per_sec;
 
-    this.cpuHistory = [...this.cpuHistory.slice(-(MAX_HISTORY - 1)), cpuVal];
-    this.ramHistory = [...this.ramHistory.slice(-(MAX_HISTORY - 1)), ramVal];
-    this.gpuHistory = [...this.gpuHistory.slice(-(MAX_HISTORY - 1)), gpuVal];
-    this.diskReadHistory = [
-      ...this.diskReadHistory.slice(-(MAX_HISTORY - 1)),
-      snapshot.disk.read_bytes_per_sec,
-    ];
-    this.diskWriteHistory = [
-      ...this.diskWriteHistory.slice(-(MAX_HISTORY - 1)),
-      snapshot.disk.write_bytes_per_sec,
-    ];
-    this.netRxHistory = [
-      ...this.netRxHistory.slice(-(MAX_HISTORY - 1)),
-      snapshot.network.total_received_bytes_per_sec,
-    ];
-    this.netTxHistory = [
-      ...this.netTxHistory.slice(-(MAX_HISTORY - 1)),
-      snapshot.network.total_transmitted_bytes_per_sec,
-    ];
-    this.timestamps = [...this.timestamps.slice(-(MAX_HISTORY - 1)), Date.now()];
+    this.cpuHistory.push(cpuVal);
+    this.ramHistory.push(ramVal);
+    this.gpuHistory.push(gpuVal);
+    this.diskReadHistory.push(diskR);
+    this.diskWriteHistory.push(diskW);
+    this.diskTotalHistory.push(diskR + diskW);
+    this.netRxHistory.push(netRx);
+    this.netTxHistory.push(netTx);
+    this.netTotalHistory.push(netRx + netTx);
+    this.timestamps.push(snapshot.timestamp || Date.now());
 
     this.updateBound("cpu_temp", snapshot.thermal.cpu_temp_c);
     this.updateBound("gpu_temp", snapshot.thermal.gpu_temp_c);
@@ -93,6 +107,8 @@ class StatsStore {
     for (const fan of snapshot.fans) {
       this.updateBound(`fan_${fan.index}`, fan.rpm);
     }
+
+    this.version += 1;
   }
 
   private updateBound(key: string, val: number) {
@@ -100,13 +116,11 @@ class StatsStore {
     const prev = this.sensorBounds[key];
     if (!prev) {
       this.sensorBounds[key] = { min: val, max: val };
-    } else {
-      if (val < prev.min || val > prev.max) {
-        this.sensorBounds[key] = {
-          min: Math.min(prev.min, val),
-          max: Math.max(prev.max, val),
-        };
-      }
+    } else if (val < prev.min || val > prev.max) {
+      this.sensorBounds[key] = {
+        min: Math.min(prev.min, val),
+        max: Math.max(prev.max, val),
+      };
     }
   }
 
@@ -124,7 +138,13 @@ class StatsStore {
 
 function createMockSnapshot(tick: number): SystemSnapshot {
   const jitter = (base: number, amp: number, phase = 0) =>
-    Math.max(0.2, Math.min(99.5, base + Math.sin((tick + phase) * 0.45) * amp + ((tick * 17 + phase * 31) % 7) * 0.4));
+    Math.max(
+      0.2,
+      Math.min(
+        99.5,
+        base + Math.sin((tick + phase) * 0.45) * amp + ((tick * 17 + phase * 31) % 7) * 0.4
+      )
+    );
 
   const cpu = jitter(23.7, 8.5, 1);
   const ramUsed = 11.4 * 1024 ** 3 + Math.sin(tick * 0.15) * 0.25 * 1024 ** 3;
@@ -132,7 +152,7 @@ function createMockSnapshot(tick: number): SystemSnapshot {
   const gpu = jitter(11.3, 6.2, 3);
 
   return {
-    timestamp: Math.floor(Date.now() / 1000),
+    timestamp: Date.now(),
     cpu: {
       global_usage: cpu,
       per_core: Array.from({ length: 10 }, (_, i) => jitter(i < 4 ? 14 : 28, 12, i)),

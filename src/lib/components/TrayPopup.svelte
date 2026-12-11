@@ -18,12 +18,6 @@
   let ramGb = $derived(formatBytes(snapshot.memory.used_bytes));
   let ramTotalGb = $derived(formatBytes(snapshot.memory.total_bytes));
   let diskTotalRate = $derived(snapshot.disk.read_bytes_per_sec + snapshot.disk.write_bytes_per_sec);
-  let diskSeries = $derived(
-    stats.diskReadHistory.map((r, i) => r + (stats.diskWriteHistory[i] ?? 0))
-  );
-  let netSeries = $derived(
-    stats.netRxHistory.map((r, i) => r + (stats.netTxHistory[i] ?? 0))
-  );
 
   async function openDashboard() {
     try {
@@ -105,7 +99,7 @@
         <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--s-cpu);"></span>
         <span style="color: var(--text-2);">CPU</span>
       </div>
-      <Sparkline data={stats.cpuHistory.slice(-30)} width={104} height={20} color="var(--s-cpu)" />
+      <Sparkline data={stats.cpuHistory} limit={30} version={stats.version} width={104} height={20} color="var(--s-cpu)" />
       <div class="w-20 text-right font-num font-medium">
         {snapshot.cpu.global_usage.toFixed(1)}<span class="text-[10px] ml-0.5" style="color: var(--text-3);">%</span>
       </div>
@@ -117,7 +111,7 @@
         <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--s-mem);"></span>
         <span style="color: var(--text-2);">Memory</span>
       </div>
-      <Sparkline data={stats.ramHistory.slice(-30)} width={104} height={20} color="var(--s-mem)" />
+      <Sparkline data={stats.ramHistory} limit={30} version={stats.version} width={104} height={20} color="var(--s-mem)" />
       <div class="w-20 text-right font-num font-medium truncate" title="{ramGb} / {ramTotalGb}">
         {ramGb}
       </div>
@@ -129,7 +123,7 @@
         <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--s-gpu);"></span>
         <span style="color: var(--text-2);">GPU</span>
       </div>
-      <Sparkline data={stats.gpuHistory.slice(-30)} width={104} height={20} color="var(--s-gpu)" />
+      <Sparkline data={stats.gpuHistory} limit={30} version={stats.version} width={104} height={20} color="var(--s-gpu)" />
       <div class="w-20 text-right font-num font-medium">
         {snapshot.gpu.usage_percent.toFixed(1)}<span class="text-[10px] ml-0.5" style="color: var(--text-3);">%</span>
       </div>
@@ -141,7 +135,7 @@
         <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--s-disk);"></span>
         <span style="color: var(--text-2);">Disk</span>
       </div>
-      <Sparkline data={diskSeries.slice(-30)} width={104} height={20} color="var(--s-disk)" max={0} />
+      <Sparkline data={stats.diskTotalHistory} limit={30} version={stats.version} width={104} height={20} color="var(--s-disk)" max={0} />
       <div class="w-20 text-right font-num font-medium text-[11px]">
         {formatRate(diskTotalRate)}
       </div>
@@ -153,7 +147,7 @@
         <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--s-net);"></span>
         <span style="color: var(--text-2);">Net</span>
       </div>
-      <Sparkline data={netSeries.slice(-30)} width={104} height={20} color="var(--s-net)" max={0} />
+      <Sparkline data={stats.netTotalHistory} limit={30} version={stats.version} width={104} height={20} color="var(--s-net)" max={0} />
       <div class="w-20 text-right font-num font-medium text-[11px]">
         ↓ {formatRate(snapshot.network.total_received_bytes_per_sec, settings.netUnit)}
       </div>

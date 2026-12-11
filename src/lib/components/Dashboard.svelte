@@ -5,6 +5,7 @@
   import { theme } from "../stores/theme.svelte";
   import { settings } from "../stores/settings.svelte";
   import { formatBytes, formatRate, formatTemp, formatUptime } from "../utils/format";
+  import { detectGpuCapability } from "../gpu/chartRenderer";
   import Sparkline from "./ui/Sparkline.svelte";
   import LineChart, { type ChartSeries } from "./ui/LineChart.svelte";
   import CapacityBar from "./ui/CapacityBar.svelte";
@@ -23,6 +24,7 @@
   let showMem = $state(true);
   let showGpu = $state(true);
   let showSettings = $state(false);
+  const gpuCap = detectGpuCapability();
 
   let sampleLimit = $derived(settings.timeWindow === "5m" ? 300 : 60);
 
@@ -48,25 +50,13 @@
     snapshot.disk.read_bytes_per_sec + snapshot.disk.write_bytes_per_sec
   );
 
-  let diskSeries = $derived(
-    stats.diskReadHistory
-      .slice(-sampleLimit)
-      .map((r, i) => r + (stats.diskWriteHistory.slice(-sampleLimit)[i] ?? 0))
-  );
-
-  let netSeries = $derived(
-    stats.netRxHistory
-      .slice(-sampleLimit)
-      .map((r, i) => r + (stats.netTxHistory.slice(-sampleLimit)[i] ?? 0))
-  );
-
   let chartSeries = $derived.by<ChartSeries[]>(() => {
     const out: ChartSeries[] = [];
     if (showCpu) {
       out.push({
         id: "cpu",
         label: "CPU",
-        data: stats.cpuHistory.slice(-sampleLimit),
+        data: stats.cpuHistory,
         color: "var(--s-cpu)",
       });
     }
@@ -74,7 +64,7 @@
       out.push({
         id: "mem",
         label: "Memory",
-        data: stats.ramHistory.slice(-sampleLimit),
+        data: stats.ramHistory,
         color: "var(--s-mem)",
       });
     }
@@ -82,12 +72,46 @@
       out.push({
         id: "gpu",
         label: "GPU",
-        data: stats.gpuHistory.slice(-sampleLimit),
+        data: stats.gpuHistory,
         color: "var(--s-gpu)",
       });
     }
     return out;
   });
+
+  const diskChartSeries: ChartSeries[] = [
+    {
+      id: "read",
+      label: "Read",
+      data: stats.diskReadHistory,
+      color: "var(--s-disk)",
+      formatValue: (v) => formatRate(v),
+    },
+    {
+      id: "write",
+      label: "Write",
+      data: stats.diskWriteHistory,
+      color: "#a8691c",
+      formatValue: (v) => formatRate(v),
+    },
+  ];
+
+  let netChartSeries = $derived<ChartSeries[]>([
+    {
+      id: "rx",
+      label: "Receive",
+      data: stats.netRxHistory,
+      color: "var(--s-net)",
+      formatValue: (v) => formatRate(v, settings.netUnit),
+    },
+    {
+      id: "tx",
+      label: "Transmit",
+      data: stats.netTxHistory,
+      color: "#2b6cb0",
+      formatValue: (v) => formatRate(v, settings.netUnit),
+    },
+  ]);
 
   function boundText(key: string, unit = "°C"): { min: string; max: string } {
     const b = stats.sensorBounds[key];
@@ -237,7 +261,7 @@
             {snapshot.cpu.core_count}C/{snapshot.cpu.thread_count}T · {avgFreq > 0 ? `${avgFreq} MHz` : "—"}
           </div>
         </div>
-        <Sparkline data={stats.cpuHistory.slice(-30)} width={48} height={22} color="var(--s-cpu)" />
+        <Sparkline data={stats.cpuHistory} limit={30} version={stats.version} width={48} height={22} color="var(--s-cpu)" />
       </div>
 
       <!-- Memory -->
@@ -256,7 +280,7 @@
             Avail {formatBytes(snapshot.memory.available_bytes)} · Swap {formatBytes(snapshot.memory.swap_used_bytes)}
           </div>
         </div>
-        <Sparkline data={stats.ramHistory.slice(-30)} width={44} height={22} color="var(--s-mem)" />
+        <Sparkline data={stats.ramHistory} limit={30} version={stats.version} width={44} height={22} color="var(--s-mem)" />
       </div>
 
       <!-- GPU -->
@@ -279,7 +303,7 @@
             {/if}
           </div>
         </div>
-        <Sparkline data={stats.gpuHistory.slice(-30)} width={48} height={22} color="var(--s-gpu)" />
+        <Sparkline data={stats.gpuHistory} limit={30} version={stats.version} width={48} height={22} color="var(--s-gpu)" />
       </div>
 
       <!-- Disk I/O -->
@@ -296,7 +320,7 @@
             R {formatRate(snapshot.disk.read_bytes_per_sec)} · W {formatRate(snapshot.disk.write_bytes_per_sec)}
           </div>
         </div>
-        <Sparkline data={diskSeries.slice(-30)} width={44} height={22} color="var(--s-disk)" max={0} />
+        <Sparkline data={stats.diskTotalHistory} limit={30} version={stats.version} width={44} height={22} color="var(--s-disk)" max={0} />
       </div>
 
       <!-- Network -->
@@ -313,7 +337,7 @@
             ↑ {formatRate(snapshot.network.total_transmitted_bytes_per_sec, settings.netUnit)}
           </div>
         </div>
-        <Sparkline data={netSeries.slice(-30)} width={44} height={22} color="var(--s-net)" max={0} />
+        <Sparkline data={stats.netTotalHistory} limit={30} version={stats.version} width={44} height={22} color="var(--s-net)" max={0} />
       </div>
     </div>
 
@@ -355,7 +379,9 @@
         </div>
         <LineChart
           series={chartSeries}
-          timestamps={stats.timestamps.slice(-sampleLimit)}
+          timestamps={stats.timestamps}
+          limit={sampleLimit}
+          version={stats.version}
           height={128}
           timeLabel={settings.timeWindow}
           paused={settings.paused}
@@ -377,23 +403,10 @@
           </span>
         </div>
         <LineChart
-          series={[
-            {
-              id: "read",
-              label: "Read",
-              data: stats.diskReadHistory.slice(-sampleLimit),
-              color: "var(--s-disk)",
-              formatValue: (v) => formatRate(v),
-            },
-            {
-              id: "write",
-              label: "Write",
-              data: stats.diskWriteHistory.slice(-sampleLimit),
-              color: "#a8691c",
-              formatValue: (v) => formatRate(v),
-            },
-          ]}
-          timestamps={stats.timestamps.slice(-sampleLimit)}
+          series={diskChartSeries}
+          timestamps={stats.timestamps}
+          limit={sampleLimit}
+          version={stats.version}
           height={128}
           yMax={0}
           formatY={(v) => formatRate(v)}
@@ -417,23 +430,10 @@
           </span>
         </div>
         <LineChart
-          series={[
-            {
-              id: "rx",
-              label: "Receive",
-              data: stats.netRxHistory.slice(-sampleLimit),
-              color: "var(--s-net)",
-              formatValue: (v) => formatRate(v, settings.netUnit),
-            },
-            {
-              id: "tx",
-              label: "Transmit",
-              data: stats.netTxHistory.slice(-sampleLimit),
-              color: "#2b6cb0",
-              formatValue: (v) => formatRate(v, settings.netUnit),
-            },
-          ]}
-          timestamps={stats.timestamps.slice(-sampleLimit)}
+          series={netChartSeries}
+          timestamps={stats.timestamps}
+          limit={sampleLimit}
+          version={stats.version}
           height={128}
           yMax={0}
           formatY={(v) => formatRate(v, settings.netUnit)}
@@ -700,7 +700,11 @@
         {settings.paused ? "Paused (Space)" : "Live"}
       </span>
       <span>·</span>
-      <span>Samples: {stats.cpuHistory.length}</span>
+      <span>Samples: {stats.version > 0 ? stats.cpuHistory.length : 0}</span>
+      <span>·</span>
+      <span title={gpuCap.renderer}>
+        {gpuCap.available ? "GPU: WebGL2" : "Render: Canvas2D"}
+      </span>
     </div>
 
     <div class="flex items-center gap-2.5 truncate">

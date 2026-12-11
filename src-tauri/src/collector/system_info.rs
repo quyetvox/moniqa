@@ -15,6 +15,25 @@ fn clean_cpu_brand(brand: &str) -> String {
         .join(" ")
 }
 
+/// Caches immutable OS/hardware metadata once so each snapshot only refreshes `uptime_secs`.
+pub struct SystemInfoCache {
+    base: SystemInfo,
+}
+
+impl SystemInfoCache {
+    pub fn new(chip_override: Option<&str>, cpu_brand: &str) -> Self {
+        Self {
+            base: collect_system_info(chip_override, cpu_brand),
+        }
+    }
+
+    pub fn snapshot(&self) -> SystemInfo {
+        let mut info = self.base.clone();
+        info.uptime_secs = System::uptime().unwrap_or(0);
+        info
+    }
+}
+
 pub fn collect_system_info(chip_override: Option<&str>, cpu_brand: &str) -> SystemInfo {
     let chip_name = match chip_override {
         Some(s) if !s.trim().is_empty() => s.to_string(),
