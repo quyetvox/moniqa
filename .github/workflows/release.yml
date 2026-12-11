@@ -1,9 +1,7 @@
-name: macOS Release
+name: Release
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -12,13 +10,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: macos-release-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  build:
-    name: Build macOS (${{ matrix.arch }})
+  build-macos:
+    name: macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -49,7 +52,7 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Verify release tag matches app version
+      - name: Verify tag matches app version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -71,7 +74,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: "-"
         run: npm run tauri -- build --target "${{ matrix.target }}" --bundles dmg
 
-      - name: Prepare release asset
+      - name: Collect DMG
         env:
           REF_NAME: ${{ github.ref_name }}
           ARCH: ${{ matrix.arch }}
@@ -87,23 +90,96 @@ jobs:
           mkdir -p release-assets
           cp "$dmg_path" "release-assets/MoniQA-${REF_NAME}-macos-${ARCH}.dmg"
 
-      - name: Upload release asset
+      - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
-          name: MoniQA-${{ matrix.arch }}
+          name: MoniQA-macos-${{ matrix.arch }}
           path: release-assets/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Verify tag matches app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          APP_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ "$RELEASE_TAG" != "v$APP_VERSION" ]; then
+            echo "Tag $RELEASE_TAG does not match app version v$APP_VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Check frontend
+        run: npm run check
+
+      - name: Build Windows installers (EXE + MSI)
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis,msi
+
+      - name: Collect EXE + MSI
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          base="src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          name="${REF_NAME//\//-}"
+          mkdir -p release-assets
+          exe_path="$(find "$base/nsis" -maxdepth 1 -type f -name '*.exe' -print -quit)"
+          msi_path="$(find "$base/msi" -maxdepth 1 -type f -name '*.msi' -print -quit)"
+          if [ -z "$exe_path" ] || [ -z "$msi_path" ]; then
+            echo "Missing installer (exe='$exe_path' msi='$msi_path')" >&2
+            exit 1
+          fi
+          cp "$exe_path" "release-assets/MoniQA-${name}-windows-x64-setup.exe"
+          cp "$msi_path" "release-assets/MoniQA-${name}-windows-x64.msi"
+
+      - name: Upload EXE + MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoniQA-windows-x64
+          path: release-assets/*
           if-no-files-found: error
           retention-days: 7
 
   publish:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs:
+      - build-macos
+      - build-windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download macOS builds
+      - name: Download all installers
         uses: actions/download-artifact@v4
         with:
           pattern: MoniQA-*
@@ -113,7 +189,11 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
           name: MoniQA ${{ github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
-          files: release-assets/*.dmg
+          files: |
+            release-assets/*.dmg
+            release-assets/*.exe
+            release-assets/*.msi

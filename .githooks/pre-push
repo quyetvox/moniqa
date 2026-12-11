@@ -1,81 +1,133 @@
-# #!/usr/bin/env bash
-# set -euo pipefail
+#!/usr/bin/env bash
+set -euo pipefail
 
-# # Skip when invoked by the hook itself
-# if [ "${MONIQA_RELEASE_PUSH:-0}" = "1" ]; then
-#   exit 0
-# fi
+# Re-entry guard: the hook pushes the release itself, so skip that nested push.
+if [ "${MONIQA_RELEASE_PUSH:-0}" = "1" ]; then
+  exit 0
+fi
 
-# remote="$1"
-# zero_sha="0000000000000000000000000000000000000000"
-# pushing_main=0
+remote="${1:-origin}"
+zero_sha="0000000000000000000000000000000000000000"
+pushing_main=0
+refspecs=()
 
-# while read -r local_ref local_sha remote_ref remote_sha; do
-#   if [ "$local_ref" = "refs/heads/main" ] && [ "$remote_ref" = "refs/heads/main" ] && [ "$local_sha" != "$zero_sha" ] && [ "$local_sha" != "$remote_sha" ]; then
-#     pushing_main=1
-#   fi
-# done
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "${local_ref:-}" ] || continue
+  if [ "$local_ref" = "refs/heads/main" ] && [ "${local_sha:-}" != "$zero_sha" ] && [ "${local_sha:-}" != "${remote_sha:-}" ]; then
+    pushing_main=1
+  fi
+  if [ "$local_ref" != "refs/heads/main" ]; then
+    if [ "${local_sha:-}" = "$zero_sha" ]; then
+      refspecs+=(":${remote_ref}")
+    else
+      refspecs+=("${local_ref}:${remote_ref}")
+    fi
+  fi
+done
 
-# # Only auto-bump when pushing new commits to main
-# if [ "$pushing_main" -ne 1 ]; then
-#   exit 0
-# fi
+# Only auto-release on new commits pushed to main.
+if [ "$pushing_main" -ne 1 ]; then
+  exit 0
+fi
 
-# # If HEAD is already tagged with a release tag, push normally without bumping again
-# if git tag --points-at HEAD | grep -q '^v'; then
-#   exit 0
-# fi
+# HEAD already released: nothing to bump.
+if git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  exit 0
+fi
 
-# # Avoid accidentally committing unrelated staged changes
-# if ! git diff --cached --quiet; then
-#   echo "pre-push: staged changes detected. Commit or unstage them before pushing to main." >&2
-#   exit 1
-# fi
+version_files=(
+  package.json
+  package-lock.json
+  src-tauri/tauri.conf.json
+  src-tauri/Cargo.toml
+  src-tauri/Cargo.lock
+)
 
-# next_version="$(node -e '
-# const fs = require("fs");
-# const confPath = "src-tauri/tauri.conf.json";
-# const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
-# const parts = String(conf.version).split(".").map(Number);
-# if (parts.length !== 3 || parts.some(Number.isNaN)) {
-#   console.error("Invalid semver version in " + confPath + ": " + conf.version);
-#   process.exit(1);
-# }
-# parts[2] += 1;
-# const next = parts.join(".");
-# conf.version = next;
-# fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
+# Refuse to overwrite uncommitted work in the files the hook rewrites.
+if ! git diff --quiet -- "${version_files[@]}" || ! git diff --cached --quiet -- "${version_files[@]}"; then
+  echo "pre-push: uncommitted changes in version files. Commit or stash them before pushing to main." >&2
+  exit 1
+fi
 
-# const pkgPath = "package.json";
-# const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-# pkg.version = next;
-# fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+# Base the bump on the highest existing release tag, falling back to the app version.
+latest_tag="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 || true)"
 
-# const cargoPath = "src-tauri/Cargo.toml";
-# const cargo = fs.readFileSync(cargoPath, "utf8");
-# const updatedCargo = cargo.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${next}$2`);
-# if (cargo === updatedCargo) {
-#   console.error("Failed to update version in " + cargoPath);
-#   process.exit(1);
-# }
-# fs.writeFileSync(cargoPath, updatedCargo);
+next_version="$(NEXT_BASE="${latest_tag}" node -e '
+const fs = require("fs");
 
-# process.stdout.write(next);
-# ')"
+const parse = (value) => {
+  const parts = String(value || "").split(".").map(Number);
+  return parts.length === 3 && parts.every(Number.isInteger) ? parts : [0, 0, 0];
+};
+const isNewer = (a, b) =>
+  a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && a[2] > b[2])));
 
-# tag="v$next_version"
+const confPath = "src-tauri/tauri.conf.json";
+const conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+const base = parse(process.env.NEXT_BASE);
+const current = parse(conf.version);
+const from = isNewer(base, current) ? base : current;
+const next = `${from[0]}.${from[1]}.${from[2] + 1}`;
 
-# if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-#   echo "pre-push: tag $tag already exists." >&2
-#   git checkout -- src-tauri/tauri.conf.json package.json src-tauri/Cargo.toml
-#   exit 1
-# fi
+conf.version = next;
+fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
 
-# git commit --only src-tauri/tauri.conf.json package.json src-tauri/Cargo.toml -m "chore(release): $tag"
-# git tag -a "$tag" -m "Release $tag"
+const pkgPath = "package.json";
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+pkg.version = next;
+fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
 
-# echo "pre-push: auto-bumped to $tag, pushing main and tag $tag to $remote..."
-# MONIQA_RELEASE_PUSH=1 git push --no-verify "$remote" "refs/heads/main:refs/heads/main" "refs/tags/$tag"
+const lockPath = "package-lock.json";
+const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+lock.version = next;
+if (lock.packages && lock.packages[""]) {
+  lock.packages[""].version = next;
+}
+fs.writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
 
-# echo "pre-push: done! $tag has been pushed (ignore the outer git push abort message below)."
-# exit 1
+const cargoPath = "src-tauri/Cargo.toml";
+const cargo = fs.readFileSync(cargoPath, "utf8");
+const nextCargo = cargo.replace(/^(version\s*=\s*")[^"]+(")/m, `$1${next}$2`);
+if (cargo === nextCargo) {
+  console.error("Failed to update version in " + cargoPath);
+  process.exit(1);
+}
+fs.writeFileSync(cargoPath, nextCargo);
+
+const cargoLockPath = "src-tauri/Cargo.lock";
+const cargoLock = fs.readFileSync(cargoLockPath, "utf8");
+const nextCargoLock = cargoLock.replace(
+  /(\[\[package\]\]\nname = "moniqa"\nversion = ")[^"]+(")/,
+  `$1${next}$2`
+);
+if (cargoLock === nextCargoLock) {
+  console.error("Failed to update version in " + cargoLockPath);
+  process.exit(1);
+}
+fs.writeFileSync(cargoLockPath, nextCargoLock);
+
+process.stdout.write(next);
+')"
+
+tag="v${next_version}"
+
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  echo "pre-push: tag $tag already exists; restore version files and retry." >&2
+  git checkout -- "${version_files[@]}"
+  exit 1
+fi
+
+git commit --only "${version_files[@]}" -m "chore(release): $tag"
+git tag -a "$tag" -m "Release $tag"
+
+if ! MONIQA_RELEASE_PUSH=1 git push --no-verify "$remote" "refs/heads/main:refs/heads/main" "refs/tags/$tag" ${refspecs[@]+"${refspecs[@]}"}; then
+  echo "pre-push: failed to push $tag. The local release commit and tag were kept; push them manually." >&2
+  exit 1
+fi
+
+echo "=============================================================================="
+echo "pre-push: created release $tag and pushed main + $tag to $remote."
+echo "pre-push: the original push was aborted on purpose because it predates the"
+echo "pre-push: release commit. Nothing else to do; CI is building $tag now."
+echo "=============================================================================="
+exit 1
